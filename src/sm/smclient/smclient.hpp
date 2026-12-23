@@ -19,10 +19,10 @@
 #include <servicemanager/v5/servicemanager.grpc.pb.h>
 
 #include <core/common/iamclient/itf/certprovider.hpp>
-#include <core/common/instancestatusprovider/itf/instancestatusprovider.hpp>
 #include <core/common/monitoring/itf/monitoring.hpp>
 #include <core/common/networkmanager/itf/networkprovider.hpp>
 #include <core/common/nodeconfig/itf/jsonprovider.hpp>
+#include <core/common/statushandler/itf/statushandler.hpp>
 #include <core/common/tools/error.hpp>
 #include <core/common/types/instance.hpp>
 #include <core/sm/launcher/itf/launcher.hpp>
@@ -32,6 +32,7 @@
 #include <core/sm/resourcemanager/itf/resourceinfoprovider.hpp>
 #include <core/sm/smclient/itf/connection.hpp>
 #include <core/sm/smclient/itf/smclient.hpp>
+#include <core/sm/statushandler/itf/sender.hpp>
 
 #include <common/iamclient/itf/tlscredentials.hpp>
 
@@ -59,7 +60,8 @@ public:
      * @param launcher launcher.
      * @param logProvider log provider.
      * @param monitoring monitoring.
-     * @param instanceStatusProvider instance status provider.
+     * @param statusHandler instances status handler.
+     * @param statusConnectListener status handler connect listener, notified before the SM info is sent.
      * @param jsonProvider JSON provider.
      * @param networkUpdateHandler handler for pending firewall update notifications.
      * @param secureConnection secure connection flag.
@@ -71,7 +73,7 @@ public:
         resourcemanager::ResourceInfoProviderItf& resourceInfoProvider,
         nodeconfig::NodeConfigHandlerItf& nodeConfigHandler, launcher::LauncherItf& launcher,
         logging::LogProviderItf& logProvider, aos::monitoring::MonitoringItf& monitoring,
-        aos::instancestatusprovider::ProviderItf&     instanceStatusProvider,
+        aos::statushandler::HandlerItf& statusHandler, aos::sm::smclient::ConnectListenerItf& statusConnectListener,
         aos::nodeconfig::JSONProviderItf&             jsonProvider,
         aos::networkmanager::PendingUpdateHandlerItf& networkUpdateHandler, bool secureConnection = true);
 
@@ -128,10 +130,10 @@ public:
      */
     Error SendLog(const PushLog& log) override;
 
-    // aos::sm::launcher::SenderItf interface
+    // aos::sm::statushandler::SenderItf interface
 
     /**
-     * Sends node instances statuses.
+     * Sends node instances statuses to CM.
      *
      * @param statuses instances statuses.
      * @return Error.
@@ -139,12 +141,12 @@ public:
     Error SendNodeInstancesStatuses(const Array<aos::InstanceStatus>& statuses) override;
 
     /**
-     * Sends update instances statuses.
+     * Sends instance status to CM.
      *
-     * @param statuses instances statuses.
+     * @param status instance status.
      * @return Error.
      */
-    Error SendUpdateInstancesStatuses(const Array<aos::InstanceStatus>& statuses) override;
+    Error SendInstanceStatus(const aos::InstanceStatus& status) override;
 
     // aos::common::imagemanager::BlobInfoProviderItf interface
 
@@ -264,8 +266,8 @@ private:
     std::unique_ptr<grpc::ClientContext> CreateClientContext();
     Error                                CreateCredentials();
 
-    bool SendSMInfo();
-    bool SendNodeInstancesStatus();
+    bool  SendSMInfo();
+    Error WriteMessage(const smproto::SMOutgoingMessages& message);
 
     bool RegisterSM(const std::string& url);
     void ConnectionLoop() noexcept;
@@ -286,6 +288,8 @@ private:
     Error ProcessInstanceCrashLogRequest(const smproto::InstanceCrashLogRequest& request);
     Error ProcessGetAverageMonitoring();
     Error ProcessConnectionStatus(const smproto::ConnectionStatus& status);
+    Error ProcessNodeInstancesStatus(const smproto::NodeInstancesStatus& status);
+    Error ProcessInstanceStatus(const smproto::InstanceStatus& status);
 
     Config                                     mConfig {};
     std::string                                mNodeID;
@@ -297,7 +301,8 @@ private:
     launcher::LauncherItf*                     mLauncher {};
     logging::LogProviderItf*                   mLogProvider {};
     aos::monitoring::MonitoringItf*            mMonitoring {};
-    aos::instancestatusprovider::ProviderItf*  mInstanceStatusProvider {};
+    aos::statushandler::HandlerItf*            mStatusHandler {};
+    aos::sm::smclient::ConnectListenerItf*     mStatusConnectListener {};
     aos::nodeconfig::JSONProviderItf*          mJSONProvider {};
     bool                                       mSecureConnection {};
     std::shared_ptr<grpc::ChannelCredentials>  mCredentials;
