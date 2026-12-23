@@ -23,7 +23,8 @@ SMHandler::SMHandler(grpc::ServerContext*                                       
     grpc::ServerReaderWriter<servicemanager::v5::SMIncomingMessages, servicemanager::v5::SMOutgoingMessages>* stream,
     alerts::ReceiverItf& alertsReceiver, SenderItf& logSender, launcher::SenderItf& envVarsStatusSender,
     monitoring::ReceiverItf& monitoringReceiver, launcher::InstanceStatusReceiverItf& instanceStatusReceiver,
-    nodeinfoprovider::SMInfoReceiverItf& smInfoReceiver, NodeConnectionStatusListenerItf& connStatusListener)
+    aos::statushandler::HandlerItf& statusHandler, nodeinfoprovider::SMInfoReceiverItf& smInfoReceiver,
+    NodeConnectionStatusListenerItf& connStatusListener)
     : mContext(context)
     , mStream(stream)
     , mAlertsReceiver(&alertsReceiver)
@@ -31,6 +32,7 @@ SMHandler::SMHandler(grpc::ServerContext*                                       
     , mEnvVarsStatusSender(&envVarsStatusSender)
     , mMonitoringReceiver(&monitoringReceiver)
     , mInstanceStatusReceiver(&instanceStatusReceiver)
+    , mStatusHandler(&statusHandler)
     , mSMInfoReceiver(&smInfoReceiver)
     , mConnStatusListener(&connStatusListener)
 {
@@ -220,6 +222,13 @@ void SMHandler::ReadMessages()
                               << Log::Field(AOS_ERROR_WRAP(*err));
                 }
             } else {
+                // The statuses are set in the read thread, so they are handled before the responses and the
+                // disconnect received after them.
+                if (auto setErr = SetStatuses(outgoingMsg); !setErr.IsNone()) {
+                    LOG_ERR() << "Failed to set instances statuses" << Log::Field("nodeID", GetNodeID())
+                              << Log::Field(setErr);
+                }
+
                 std::lock_guard lock {mMutex};
 
                 mMessageQueue.push(outgoingMsg);
@@ -261,8 +270,8 @@ void SMHandler::ProcessMessages()
 
             if (outgoingMsg.has_sm_info()) {
                 err = ProcessSMInfo(outgoingMsg.sm_info());
-            } else if (outgoingMsg.has_update_instances_status()) {
-                err = ProcessUpdateInstancesStatus(outgoingMsg.update_instances_status());
+            } else if (outgoingMsg.has_instance_status()) {
+                err = ProcessInstanceStatus(outgoingMsg.instance_status());
             } else if (outgoingMsg.has_node_instances_status()) {
                 err = ProcessNodeInstancesStatus(outgoingMsg.node_instances_status());
             } else if (outgoingMsg.has_log()) {
@@ -319,19 +328,33 @@ Error SMHandler::ProcessSMInfo(const servicemanager::v5::SMInfo& smInfo)
     return ErrorEnum::eNone;
 }
 
-Error SMHandler::ProcessUpdateInstancesStatus(const servicemanager::v5::UpdateInstancesStatus& status)
+Error SMHandler::SetStatuses(const servicemanager::v5::SMOutgoingMessages& msg)
 {
-    LOG_DBG() << "Process update instances status" << Log::Field("nodeID", GetNodeID());
+    if (msg.has_instance_status()) {
+        LOG_DBG() << "Set instance status" << Log::Field("nodeID", msg.instance_status().node_id().c_str());
 
-    for (const auto& grpcInstanceStatus : status.instances()) {
         auto instanceStatus = std::make_unique<InstanceStatus>();
 
-        if (auto err = common::pbconvert::ConvertFromProto(grpcInstanceStatus, GetNodeID(), *instanceStatus);
-            !err.IsNone()) {
-            return AOS_ERROR_WRAP(err);
+        if (auto err = ConvertInstanceStatus(msg.instance_status(), *instanceStatus); !err.IsNone()) {
+            return err;
         }
 
-        if (auto err = mInstanceStatusReceiver->OnInstanceStatusReceived(*instanceStatus); !err.IsNone()) {
+        if (auto err = mStatusHandler->SetInstanceStatus(*instanceStatus); !err.IsNone()) {
+            return AOS_ERROR_WRAP(err);
+        }
+    } else if (msg.has_node_instances_status()) {
+        LOG_DBG() << "Set node instances statuses"
+                  << Log::Field("nodeID", msg.node_instances_status().node_id().c_str());
+
+        auto statuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
+
+        if (auto err = ConvertNodeInstancesStatuses(msg.node_instances_status(), *statuses); !err.IsNone()) {
+            return err;
+        }
+
+        if (auto err
+            = mStatusHandler->SetNodeInstancesStatuses(msg.node_instances_status().node_id().c_str(), *statuses);
+            !err.IsNone()) {
             return AOS_ERROR_WRAP(err);
         }
     }
@@ -339,24 +362,63 @@ Error SMHandler::ProcessUpdateInstancesStatus(const servicemanager::v5::UpdateIn
     return ErrorEnum::eNone;
 }
 
-Error SMHandler::ProcessNodeInstancesStatus(const servicemanager::v5::NodeInstancesStatus& status)
+Error SMHandler::ConvertInstanceStatus(const servicemanager::v5::InstanceStatus& src, InstanceStatus& dst)
 {
-    LOG_DBG() << "Process node instances status" << Log::Field("nodeID", GetNodeID());
+    // SM sends its statuses before the SM info, so the node ID is taken from the message, not from the connection.
+    if (auto err = common::pbconvert::ConvertFromProto(src, src.node_id().c_str(), dst); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
 
-    auto statuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
+    return ErrorEnum::eNone;
+}
 
-    for (const auto& grpcInstanceStatus : status.instances()) {
-        if (auto err = statuses->EmplaceBack(); !err.IsNone()) {
+Error SMHandler::ConvertNodeInstancesStatuses(
+    const servicemanager::v5::NodeInstancesStatus& src, Array<InstanceStatus>& dst)
+{
+    // SM sends its statuses before the SM info, so the node ID is taken from the message, not from the connection.
+    for (const auto& grpcInstanceStatus : src.instances()) {
+        if (auto err = dst.EmplaceBack(); !err.IsNone()) {
             return AOS_ERROR_WRAP(err);
         }
 
-        if (auto err = common::pbconvert::ConvertFromProto(grpcInstanceStatus, GetNodeID(), statuses->Back());
+        if (auto err = common::pbconvert::ConvertFromProto(grpcInstanceStatus, src.node_id().c_str(), dst.Back());
             !err.IsNone()) {
             return AOS_ERROR_WRAP(err);
         }
     }
 
-    if (auto err = mInstanceStatusReceiver->OnNodeInstancesStatusesReceived(GetNodeID(), *statuses); !err.IsNone()) {
+    return ErrorEnum::eNone;
+}
+
+Error SMHandler::ProcessInstanceStatus(const servicemanager::v5::InstanceStatus& status)
+{
+    LOG_DBG() << "Process instance status" << Log::Field("nodeID", status.node_id().c_str());
+
+    auto instanceStatus = std::make_unique<InstanceStatus>();
+
+    if (auto err = ConvertInstanceStatus(status, *instanceStatus); !err.IsNone()) {
+        return err;
+    }
+
+    if (auto err = mInstanceStatusReceiver->OnInstanceStatusReceived(*instanceStatus); !err.IsNone()) {
+        return AOS_ERROR_WRAP(err);
+    }
+
+    return ErrorEnum::eNone;
+}
+
+Error SMHandler::ProcessNodeInstancesStatus(const servicemanager::v5::NodeInstancesStatus& status)
+{
+    LOG_DBG() << "Process node instances status" << Log::Field("nodeID", status.node_id().c_str());
+
+    auto statuses = std::make_unique<StaticArray<InstanceStatus, cMaxNumInstances>>();
+
+    if (auto err = ConvertNodeInstancesStatuses(status, *statuses); !err.IsNone()) {
+        return err;
+    }
+
+    if (auto err = mInstanceStatusReceiver->OnNodeInstancesStatusesReceived(status.node_id().c_str(), *statuses);
+        !err.IsNone()) {
         return AOS_ERROR_WRAP(err);
     }
 
@@ -465,6 +527,38 @@ Error SMHandler::GetAverageMonitoring(aos::monitoring::NodeMonitoringData& monit
     }
 
     return ErrorEnum::eNone;
+}
+
+Error SMHandler::SendNodeInstancesStatuses(const String& nodeID, const Array<InstanceStatus>& statuses)
+{
+    LOG_DBG() << "Send node instances statuses" << Log::Field("targetNodeID", GetNodeID())
+              << Log::Field("nodeID", nodeID) << Log::Field("count", statuses.Size());
+
+    servicemanager::v5::SMIncomingMessages inMsg;
+    auto&                                  nodeStatus = *inMsg.mutable_node_instances_status();
+
+    nodeStatus.set_node_id(nodeID.CStr());
+
+    for (const auto& status : statuses) {
+        common::pbconvert::ConvertToProto(status, *nodeStatus.add_instances());
+    }
+
+    return SendMessage(inMsg);
+}
+
+Error SMHandler::SendInstanceStatus(const InstanceStatus& status)
+{
+    LOG_DBG() << "Send instance status" << Log::Field("targetNodeID", GetNodeID())
+              << Log::Field("instance", static_cast<const InstanceIdent&>(status))
+              << Log::Field("nodeID", status.mNodeID);
+
+    servicemanager::v5::SMIncomingMessages inMsg;
+    auto&                                  instanceStatus = *inMsg.mutable_instance_status();
+
+    common::pbconvert::ConvertToProto(status, instanceStatus);
+    instanceStatus.set_node_id(status.mNodeID.CStr());
+
+    return SendMessage(inMsg);
 }
 
 void SMHandler::OnConnect()
