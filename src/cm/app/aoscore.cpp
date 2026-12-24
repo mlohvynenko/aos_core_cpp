@@ -112,11 +112,12 @@ void AosCore::Init(const std::string& configFile)
 
     err = mLauncher.Init(mAllocator, mConfig.mLauncher, mNodeInfoProvider, mSMController, mImageManager, mOCISpec,
         mUnitConfig, mStorageState, mSMController, mAlerts, mIAMClient, utils::IsUIDValid, utils::IsGIDValid, mDatabase,
-        mCommunication);
+        mCommunication, mStatusHandler);
     AOS_ERROR_CHECK_AND_THROW(err, "can't initialize launcher");
 
     err = mUpdateManager.Init(mAllocator, {mConfig.mUnitStatusSendTimeout}, mIAMClient, mIAMClient, mUnitConfig,
-        mNodeInfoProvider, mImageManager, mImageManager, mLauncher, mCommunication, mCommunication, mDatabase);
+        mNodeInfoProvider, mImageManager, mImageManager, mLauncher, mLauncher, mStatusHandler, mCommunication,
+        mCommunication, mDatabase);
     AOS_ERROR_CHECK_AND_THROW(err, "can't initialize update manager");
 
     err = mRootCerts.Init(mAllocator, mIAMClient, mNodeInfoProvider, mCommunication, mCommunication);
@@ -281,6 +282,17 @@ void AosCore::StartManagers()
         }
     });
 
+    // Status handler subscribes to node info provider before SM controller accepts connections, so no node is active
+    // at this moment. It is started before the launcher, which sets the statuses of the unassigned instances on start.
+    err = mStatusHandler.Start();
+    AOS_ERROR_CHECK_AND_THROW(err, "can't start status handler");
+
+    mCleanupManager.AddCleanup([this]() {
+        if (auto err = mStatusHandler.Stop(); !err.IsNone()) {
+            LOG_ERR() << "Can't stop status handler" << Log::Field(err);
+        }
+    });
+
     err = mLauncher.Start();
     AOS_ERROR_CHECK_AND_THROW(err, "can't start launcher");
 
@@ -296,17 +308,6 @@ void AosCore::StartManagers()
     mCleanupManager.AddCleanup([this]() {
         if (auto err = mNetworkManager.Stop(); !err.IsNone()) {
             LOG_ERR() << "Can't stop network manager" << Log::Field(err);
-        }
-    });
-
-    // Status handler subscribes to node info provider before SM controller accepts connections, so no node is active
-    // at this moment.
-    err = mStatusHandler.Start();
-    AOS_ERROR_CHECK_AND_THROW(err, "can't start status handler");
-
-    mCleanupManager.AddCleanup([this]() {
-        if (auto err = mStatusHandler.Stop(); !err.IsNone()) {
-            LOG_ERR() << "Can't stop status handler" << Log::Field(err);
         }
     });
 
