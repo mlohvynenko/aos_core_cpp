@@ -480,7 +480,7 @@ Error SMHandler::ProcessAlert(const servicemanager::v5::Alert& alert)
     return ErrorEnum::eNone;
 }
 
-Error SMHandler::RunInstances(const Array<aos::InstanceInfo>& instances, Array<InstanceStatus>& statuses)
+Error SMHandler::RunInstances(const Array<aos::InstanceInfo>& instances)
 {
     LOG_DBG() << "Run instances for node" << Log::Field("nodeID", GetNodeID())
               << Log::Field("numInstances", instances.Size());
@@ -499,13 +499,7 @@ Error SMHandler::RunInstances(const Array<aos::InstanceInfo>& instances, Array<I
         return err;
     }
 
-    statuses.Clear();
-
-    if (auto err = common::pbconvert::ConvertFromProto(*response, GetNodeID(), statuses); !err.IsNone()) {
-        return err;
-    }
-
-    return ErrorEnum::eNone;
+    return common::pbconvert::ConvertFromProto(response->error());
 }
 
 Error SMHandler::GetAverageMonitoring(aos::monitoring::NodeMonitoringData& monitoring)
